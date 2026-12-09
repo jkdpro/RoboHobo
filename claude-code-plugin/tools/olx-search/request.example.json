@@ -1,5 +1,6 @@
 {
   "job_category": "IT",
   "employment_type": { "require": ["full_time"] },
-  "result_cap": 3
+  "result_cap": 3,
+  "location": { "city": "Examplecity", "country": "PL", "radius_km": 30 }
 }

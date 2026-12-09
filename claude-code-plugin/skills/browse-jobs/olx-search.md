@@ -52,7 +52,7 @@ Whenever require/exclude constraints are set on `employment_type`, the script al
 | --- | --- |
 | `home` | Set OLX's location control to the supplied home locality and apply `radius_km` when OLX offers a distance filter. Do not substitute the default `Cała Polska` when a home location is supplied. |
 | `home.city` | Enter the supplied city/locality verbatim and select the matching OLX suggestion. If results are ambiguous or do not identify the intended locality, ask rather than selecting a different city or silently broadening to all Poland. |
-| `home.country` | OLX.pl is the Polish-market source. Use `PL` as the country context for resolving the OLX location suggestion. If another country is supplied, do not silently search a different country or ignore it; defer OLX and ask how to proceed. |
+| `home.country` | OLX.pl is the Polish-market source. The script accepts `PL` and rejects other countries; country is validated but is not a separate portal filter or an additional constraint on suggestion matching. If another country is supplied, do not silently search a different country or ignore it; defer OLX and ask how to proceed. |
 | `radius_km` | Select an exact available distance option when possible. The inspected options were `+0`, `+2`, `+5`, `+10`, `+15`, `+30`, `+50`, `+75`, and `+100 km`. If none matches, select the smallest available option broader than the requested radius (the closest broader option) and record the applied radius. If no broader option exists, defer the OLX search and ask how to proceed rather than silently narrowing the search or exceeding the stated maximum. If no usable distance option exists, assess distance only from visible listing information and defer if the radius cannot be reliably enforced. |
 
 ## Local search script contract
@@ -64,8 +64,8 @@ The skill invokes `${CLAUDE_PLUGIN_ROOT}/tools/olx-search/olx-search.js` with No
   "job_category": "IT",
   "employment_type": { "require": ["full_time"] },
   "work_mode": { "require": ["remote"] },
-  "location": { "city": "Gdańsk", "country": "PL", "radius_km": 30 },
-  "result_cap": 5
+  "result_cap": 5,
+  "location": { "city": "Gdańsk", "country": "PL", "radius_km": 30 }
 }
 ```
 
