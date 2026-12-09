@@ -8,6 +8,8 @@ export const MAX_CARDS = 50;
 export const MAX_PAGES = 5;
 const NAVIGATION_TIMEOUT_MS = 25_000;
 const ACTION_TIMEOUT_MS = 8_000;
+const CONSENT_APPEAR_TIMEOUT_MS = 2_500;
+const CONSENT_DISMISS_TIMEOUT_MS = 5_000;
 const PAGE_PAUSE_MS = 1_000;
 const MAX_RUNTIME_MS = 90_000;
 const MAX_INPUT_BYTES = 64 * 1024;
@@ -227,17 +229,65 @@ async function selectCategory(page, slug) {
   }
 }
 
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export async function pickSuggestion(page, city, { timeoutMs = ACTION_TIMEOUT_MS } = {}) {
+  const input = page.getByRole('combobox', { name: 'Cała Polska' });
+  await input.waitFor({ state: 'visible', timeout: timeoutMs });
+  await input.fill('', { timeout: timeoutMs });
+  await input.pressSequentially(city, { delay: 35 });
+  const options = page.getByRole('option');
+  const deadline = Date.now() + timeoutMs;
+  let matchingIndices = [];
+  while (Date.now() < deadline) {
+    matchingIndices = await options.evaluateAll((elements, requestedCity) => {
+      const normalize = (value) => value.normalize('NFKD').replace(/\p{M}/gu, '').trim().toLocaleLowerCase();
+      return elements.flatMap((element, index) => {
+        const primaryLabel = (element.innerText ?? '').split(/\r?\n/).map((part) => part.trim()).find(Boolean) ?? '';
+        return normalize(primaryLabel) === normalize(requestedCity) ? [index] : [];
+      });
+    }, city);
+    if (matchingIndices.length) break;
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, Math.min(25, Math.max(1, deadline - Date.now()))));
+  }
+  if (matchingIndices.length === 0) {
+    throw new SearchError('location_suggestions_missing', `OLX showed no exact location suggestion for ${compactText(city, 100)}.`);
+  }
+  if (matchingIndices.length !== 1) {
+    throw new SearchError('ambiguous_location', `Expected one exact OLX location suggestion for ${compactText(city, 100)}, found ${matchingIndices.length}.`);
+  }
+  await options.nth(matchingIndices[0]).click({ timeout: timeoutMs });
 }
 
-async function pickSuggestion(page, city) {
-  const input = page.getByRole('combobox', { name: 'Cała Polska' });
-  await input.fill(city, { timeout: ACTION_TIMEOUT_MS });
-  const suggestion = page.getByRole('option', { name: new RegExp(`^${escapeRegExp(city)}(?:,|$)`, 'i') });
-  const count = await suggestion.count();
-  if (count !== 1) throw new SearchError('ambiguous_location', `Expected one OLX location suggestion for ${city}, found ${count}.`);
-  await suggestion.click({ timeout: ACTION_TIMEOUT_MS });
+async function consentDialog(page) {
+  const dialogs = page.getByRole('dialog');
+  for (let index = 0, count = await dialogs.count(); index < count; index += 1) {
+    const dialog = dialogs.nth(index);
+    if (!(await dialog.isVisible().catch(() => false))) continue;
+    const text = (await dialog.innerText().catch(() => '')).toLowerCase();
+    if (/privacy|cookie|consent|prywatno|ciastecz|zgod[ay]/i.test(text)) return dialog;
+  }
+  return null;
+}
+
+export async function dismissConsent(page, { appearanceTimeoutMs = CONSENT_APPEAR_TIMEOUT_MS, dismissTimeoutMs = CONSENT_DISMISS_TIMEOUT_MS } = {}) {
+  const appearanceDeadline = Date.now() + appearanceTimeoutMs;
+  let dialog = await consentDialog(page);
+  while (!dialog && Date.now() < appearanceDeadline) {
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+    dialog = await consentDialog(page);
+  }
+  if (!dialog) return;
+
+  const necessaryButton = dialog.getByRole('button', { name: 'Akceptuj niezbędne', exact: true });
+  if (await necessaryButton.count() !== 1 || !(await necessaryButton.isVisible().catch(() => false))) {
+    throw new SearchError('consent_unresolved', 'OLX consent dialog is visible but has no supported necessary-cookies-only button.');
+  }
+  await necessaryButton.click({ timeout: ACTION_TIMEOUT_MS });
+  try {
+    await dialog.waitFor({ state: 'hidden', timeout: dismissTimeoutMs });
+  } catch (error) {
+    if (error?.name !== 'TimeoutError') throw error;
+    throw new SearchError('consent_unresolved', 'OLX consent dialog remained visible after choosing necessary cookies only.');
+  }
 }
 
 async function applyLocation(page, location, applied) {
@@ -506,8 +556,7 @@ export async function executeSearch(request, { browserType = chromium } = {}) {
     checkResponse(response);
     const blocked = await detectBlocked(page);
     if (blocked) throw new SearchError('blocked', blocked);
-    const necessaryCookies = page.getByRole('button', { name: 'Akceptuj niezbędne', exact: true });
-    if (await necessaryCookies.count()) await necessaryCookies.click({ timeout: ACTION_TIMEOUT_MS });
+    await dismissConsent(page);
     const remainingBlockedState = await detectBlocked(page);
     if (remainingBlockedState) throw new SearchError('blocked', remainingBlockedState);
 

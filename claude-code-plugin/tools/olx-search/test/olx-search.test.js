@@ -8,12 +8,67 @@ import {
   MAX_RESULT_CAP,
   SearchError,
   compactText,
+  dismissConsent,
   parseCardFields,
+  pickSuggestion,
   readRequest,
   safeJobUrl,
   safeOlxUrl,
   validateRequest,
 } from '../olx-search.js';
+
+function fakeConsentPage({ dialog, button, onClick = () => {} }) {
+  const buttonLocator = {
+    count: async () => button ? 1 : 0,
+    isVisible: async () => Boolean(button),
+    click: async () => onClick(),
+  };
+  const dialogLocator = {
+    isVisible: async () => Boolean(dialog?.visible),
+    innerText: async () => dialog?.text ?? '',
+    getByRole: () => buttonLocator,
+    waitFor: async ({ state }) => {
+      if (state === 'hidden' && dialog?.visible) {
+        const error = new Error('Timed out waiting for dialog to hide');
+        error.name = 'TimeoutError';
+        throw error;
+      }
+    },
+  };
+  return {
+    getByRole: (role) => {
+      assert.equal(role, 'dialog');
+      return {
+        count: async () => dialog?.visible ? 1 : 0,
+        nth: () => dialogLocator,
+      };
+    },
+  };
+}
+
+function fakeSuggestionPage(options, { delayMs = 0 } = {}) {
+  let filledAt = null;
+  const optionLocator = {
+    nth: (index) => ({ click: async () => { assert.equal(options[index].split(/\r?\n/)[0].toLocaleLowerCase(), 'gdynia'); } }),
+    evaluateAll: async (_callback, city) => {
+      if (filledAt === null || Date.now() - filledAt < delayMs) return [];
+      return options.flatMap((text, index) => text.split(/\r?\n/)[0].toLocaleLowerCase() === city.toLocaleLowerCase() ? [index] : []);
+    },
+  };
+  return {
+    getByRole: (role) => {
+      if (role === 'combobox') {
+        return {
+          waitFor: async () => {},
+          fill: async () => {},
+          pressSequentially: async () => { filledAt = Date.now(); },
+        };
+      }
+      assert.equal(role, 'option');
+      return optionLocator;
+    },
+  };
+}
 
 const mixedModeListing = {
   position: 1,
@@ -30,6 +85,80 @@ const mixedModeListing = {
     '06 listopada 2026',
   ],
 };
+
+test('dismisses only the necessary-cookies choice and waits for the dialog to close', async () => {
+  const dialog = { text: 'Dbamy o Twoją prywatność', visible: true };
+  let clicks = 0;
+  const page = fakeConsentPage({
+    dialog,
+    button: true,
+    onClick: () => { clicks += 1; dialog.visible = false; },
+  });
+  await dismissConsent(page, { appearanceTimeoutMs: 0, dismissTimeoutMs: 10 });
+  assert.equal(clicks, 1);
+});
+
+test('does not click unsupported consent choices', async () => {
+  let clicks = 0;
+  const page = fakeConsentPage({
+    dialog: { text: 'Dbamy o Twoją prywatność', visible: true },
+    button: false,
+    onClick: () => { clicks += 1; },
+  });
+  await assert.rejects(
+    dismissConsent(page, { appearanceTimeoutMs: 0 }),
+    (error) => error instanceof SearchError && error.code === 'consent_unresolved',
+  );
+  assert.equal(clicks, 0);
+});
+
+test('waits for a consent dialog that appears shortly after page load', async () => {
+  const dialog = { text: 'Dbamy o Twoją prywatność', visible: false };
+  const page = fakeConsentPage({
+    dialog,
+    button: true,
+    onClick: () => { dialog.visible = false; },
+  });
+  setTimeout(() => { dialog.visible = true; }, 10);
+  await dismissConsent(page, { appearanceTimeoutMs: 100, dismissTimeoutMs: 10 });
+});
+
+test('fails clearly when the consent dialog stays open', async () => {
+  const page = fakeConsentPage({
+    dialog: { text: 'Dbamy o Twoją prywatność', visible: true },
+    button: true,
+  });
+  await assert.rejects(
+    dismissConsent(page, { appearanceTimeoutMs: 0, dismissTimeoutMs: 1 }),
+    (error) => error instanceof SearchError && error.code === 'consent_unresolved',
+  );
+});
+
+test('waits for delayed OLX location suggestions', async () => {
+  await pickSuggestion(fakeSuggestionPage(['Gdynia\nGdynia, Pomorskie'], { delayMs: 25 }), 'Gdynia', { timeoutMs: 100 });
+});
+
+test('reports no location suggestions after the bounded wait', async () => {
+  await assert.rejects(
+    pickSuggestion(fakeSuggestionPage([]), 'Gdynia', { timeoutMs: 10 }),
+    (error) => error instanceof SearchError && error.code === 'location_suggestions_missing',
+  );
+});
+
+test('matches the exact primary suggestion label, not city-district variants', async () => {
+  await pickSuggestion(fakeSuggestionPage(['Gdynia\nGdynia, Pomorskie', 'Gdynia, Babie Doły\\nGdynia, Pomorskie']), 'Gdynia', { timeoutMs: 100 });
+});
+
+test('preserves strict ambiguity handling when multiple exact location suggestions match', async () => {
+  await assert.rejects(
+    pickSuggestion(fakeSuggestionPage(['Gdynia\nGdynia, Pomorskie', 'Gdynia\nGdynia, another region']), 'Gdynia', { timeoutMs: 100 }),
+    (error) => error instanceof SearchError && error.code === 'ambiguous_location',
+  );
+});
+
+test('matches location suggestions without case or accent sensitivity', async () => {
+  await pickSuggestion(fakeSuggestionPage(['gdynia']), 'Gdynia', { timeoutMs: 100 });
+});
 
 test('reads a JSON request from a file without contacting OLX', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'olx-search-test-'));
