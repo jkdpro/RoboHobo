@@ -14,6 +14,7 @@ import {
   readRequest,
   safeJobUrl,
   safeOlxUrl,
+  selectCategory,
   validateRequest,
 } from '../olx-search.js';
 
@@ -43,6 +44,56 @@ function fakeConsentPage({ dialog, button, onClick = () => {} }) {
         nth: () => dialogLocator,
       };
     },
+  };
+}
+
+function fakeCategoryPage({ activeCategory = 'Praca', delayedSubmenuMs = 0, hideTarget = false, duplicateTarget = false } = {}) {
+  let expanded = false;
+  let hoveredParent = false;
+  let hoverAt = 0;
+  let changedCategory = false;
+  const menus = [
+    { items: [{ label: 'Praca', count: '63295' }], visible: true },
+    { items: [{ label: 'IT / telekomunikacja', count: '253' }, ...(duplicateTarget ? [{ label: 'IT / telekomunikacja', count: '1' }] : [])], visible: true },
+  ];
+  const isSubmenuReady = () => hoveredParent && Date.now() - hoverAt >= delayedSubmenuMs;
+  const visibleItems = (menuIndex) => {
+    if (!menus[menuIndex].visible || (menuIndex === 1 && !isSubmenuReady())) return [];
+    return menus[menuIndex].items.filter((item) => !(hideTarget && item.label === 'IT / telekomunikacja'));
+  };
+  const menuNodes = () => menus.flatMap((_, menuIndex) => {
+    if (!visibleItems(menuIndex).length) return [];
+    return [{
+      querySelectorAll: () => visibleItems(menuIndex).map((item) => ({
+        querySelector: () => ({ textContent: item.label }),
+        innerText: `${item.label}\n${item.count}`,
+      })),
+    }];
+  });
+  const menuLocators = menus.map((_, menuIndex) => ({
+    getByRole: (role) => {
+      assert.equal(role, 'menuitem');
+      return {
+        nth: (index) => ({
+          hover: async () => { hoveredParent = true; hoverAt = Date.now(); },
+          click: async () => { if (visibleItems(menuIndex)[index]?.label === 'IT / telekomunikacja') changedCategory = true; },
+        }),
+      };
+    },
+  }));
+  const categoryButton = {
+    waitFor: async () => {},
+    innerText: async () => changedCategory ? 'IT / telekomunikacja' : activeCategory,
+    getAttribute: async (name) => name === 'aria-expanded' ? String(expanded) : null,
+    click: async () => { expanded = !expanded; },
+  };
+  const allMenus = {
+    evaluateAll: async (callback) => callback(menuNodes()),
+    nth: (index) => menuLocators[index],
+  };
+  return {
+    getByTestId: (id) => { assert.equal(id, 'category-dropdown'); return categoryButton; },
+    getByRole: (role) => { assert.equal(role, 'menu'); return allMenus; },
   };
 }
 
@@ -131,6 +182,45 @@ test('fails clearly when the consent dialog stays open', async () => {
   await assert.rejects(
     dismissConsent(page, { appearanceTimeoutMs: 0, dismissTimeoutMs: 1 }),
     (error) => error instanceof SearchError && error.code === 'consent_unresolved',
+  );
+});
+
+test('selects a category by its visible label despite result-count text', async () => {
+  const page = fakeCategoryPage();
+  await selectCategory(page, 'IT', { timeoutMs: 100 });
+  assert.equal(await page.getByTestId('category-dropdown').innerText(), 'IT / telekomunikacja');
+});
+
+test('does not reselect the already-active root category before opening its submenu', async () => {
+  const page = fakeCategoryPage({ activeCategory: 'IT / telekomunikacja' });
+  await selectCategory(page, 'IT', { timeoutMs: 100 });
+  assert.equal(await page.getByTestId('category-dropdown').getAttribute('aria-expanded'), 'false');
+});
+
+test('fails closed when the active root category does not match the requested path', async () => {
+  await assert.rejects(
+    selectCategory(fakeCategoryPage({ activeCategory: 'Elektronika' }), 'IT', { timeoutMs: 50 }),
+    (error) => error instanceof SearchError && error.code === 'filter_unavailable',
+  );
+});
+
+test('waits for a delayed category submenu after hovering the parent', async () => {
+  const page = fakeCategoryPage({ delayedSubmenuMs: 20 });
+  await selectCategory(page, 'IT', { timeoutMs: 150 });
+  assert.equal(await page.getByTestId('category-dropdown').innerText(), 'IT / telekomunikacja');
+});
+
+test('reports a missing category after a bounded wait', async () => {
+  await assert.rejects(
+    selectCategory(fakeCategoryPage({ hideTarget: true }), 'IT', { timeoutMs: 30 }),
+    (error) => error instanceof SearchError && error.code === 'filter_unavailable',
+  );
+});
+
+test('fails closed when a category label is ambiguous', async () => {
+  await assert.rejects(
+    selectCategory(fakeCategoryPage({ duplicateTarget: true }), 'IT', { timeoutMs: 50 }),
+    (error) => error instanceof SearchError && error.code === 'schema_changed',
   );
 });
 

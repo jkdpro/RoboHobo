@@ -214,19 +214,73 @@ async function selectOptionInGroup(page, groupName, optionName, select) {
   if (state !== select) await option.click({ timeout: ACTION_TIMEOUT_MS });
 }
 
-async function selectCategory(page, slug) {
-  const path = FILTERS.job_category[slug].options;
-  await page.getByRole('button', { name: 'Kategoria', exact: true }).click({ timeout: ACTION_TIMEOUT_MS });
-  for (const label of path) {
-    const option = page.getByRole('option', { name: label, exact: true });
-    if (await option.count() === 1) {
-      await option.click({ timeout: ACTION_TIMEOUT_MS });
-      continue;
-    }
-    const item = page.getByText(label, { exact: true });
-    if (await item.count() !== 1) throw new SearchError('filter_unavailable', `OLX category path not found: ${path.join(' / ')}`);
-    await item.click({ timeout: ACTION_TIMEOUT_MS });
+const CATEGORY_POLL_MS = 50;
+
+function readCategoryMenus(menus) {
+  return menus.map((menu) => [...menu.querySelectorAll('[role="menuitem"]')].map((item) => {
+    const label = item.querySelector('span')?.textContent ?? item.innerText ?? '';
+    return label.trim();
+  }));
+}
+
+async function findCategoryMenuItem(page, label, { timeoutMs = ACTION_TIMEOUT_MS, required = true } = {}) {
+  const menus = page.getByRole('menu');
+  const deadline = Date.now() + timeoutMs;
+  let matches = [];
+  while (Date.now() <= deadline) {
+    const menuLabels = await menus.evaluateAll(readCategoryMenus);
+    matches = menuLabels.flatMap((items, menuIndex) => items.flatMap((itemLabel, itemIndex) =>
+      itemLabel === label ? [{ menuIndex, itemIndex }] : []));
+    if (matches.length) break;
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, Math.min(CATEGORY_POLL_MS, Math.max(1, deadline - Date.now()))));
   }
+  if (matches.length > 1) {
+    throw new SearchError('schema_changed', `OLX category label is ambiguous: ${label}.`);
+  }
+  if (matches.length === 0) {
+    if (required) throw new SearchError('filter_unavailable', `OLX category path not found: ${label}`);
+    return null;
+  }
+  return { menus, ...matches[0] };
+}
+
+export async function selectCategory(page, slug, { timeoutMs = ACTION_TIMEOUT_MS } = {}) {
+  const path = FILTERS.job_category[slug]?.options;
+  if (!path) throw new SearchError('invalid_request', `Unsupported job category: ${slug}`);
+  const target = path.at(-1);
+  const categoryButton = page.getByTestId('category-dropdown');
+  await categoryButton.waitFor({ state: 'visible', timeout: timeoutMs });
+  const currentCategory = compactText(await categoryButton.innerText());
+  if (currentCategory === target) return;
+  if (currentCategory !== path[0]) {
+    throw new SearchError('filter_unavailable', `OLX category is ${currentCategory ?? 'unknown'}; expected ${path[0]} before selecting ${target}.`);
+  }
+
+  if (await categoryButton.getAttribute('aria-expanded') !== 'true') {
+    await categoryButton.click({ timeout: timeoutMs });
+  }
+
+  let parentLabel = path[0];
+  for (const childLabel of path.slice(1)) {
+    const parent = await findCategoryMenuItem(page, parentLabel, { timeoutMs });
+    await parent.menus.nth(parent.menuIndex).getByRole('menuitem').nth(parent.itemIndex)
+      .hover({ timeout: timeoutMs });
+    await findCategoryMenuItem(page, childLabel, { timeoutMs });
+    parentLabel = childLabel;
+  }
+
+  const targetItem = await findCategoryMenuItem(page, target, { timeoutMs });
+  await targetItem.menus.nth(targetItem.menuIndex).getByRole('menuitem').nth(targetItem.itemIndex)
+    .click({ timeout: timeoutMs });
+
+  const deadline = Date.now() + timeoutMs;
+  let selected = '';
+  while (Date.now() <= deadline) {
+    selected = compactText(await categoryButton.innerText().catch(() => '')) ?? '';
+    if (selected === target) return;
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, Math.min(CATEGORY_POLL_MS, Math.max(1, deadline - Date.now()))));
+  }
+  throw new SearchError('filter_unavailable', `OLX did not confirm category selection: ${path.join(' / ')}.`);
 }
 
 export async function pickSuggestion(page, city, { timeoutMs = ACTION_TIMEOUT_MS } = {}) {
