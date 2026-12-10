@@ -1,6 +1,13 @@
 {
   "job_category": "IT",
-  "employment_type": { "require": ["full_time"] },
+  "employment_type": {
+    "require": ["full_time"],
+    "exclude": ["part_time", "temporary"]
+  },
+  "work_mode": {
+    "require": ["onsite"],
+    "exclude": ["hybrid", "remote"]
+  },
   "result_cap": 3,
   "location": { "city": "Gdynia", "country": "PL", "radius_km": 30 }
 }
