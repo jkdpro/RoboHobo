@@ -15,6 +15,7 @@ import {
   safeJobUrl,
   safeOlxUrl,
   selectCategory,
+  selectOptionInGroup,
   validateRequest,
 } from '../olx-search.js';
 
@@ -94,6 +95,80 @@ function fakeCategoryPage({ activeCategory = 'Praca', delayedSubmenuMs = 0, hide
   return {
     getByTestId: (id) => { assert.equal(id, 'category-dropdown'); return categoryButton; },
     getByRole: (role) => { assert.equal(role, 'menu'); return allMenus; },
+  };
+}
+
+function fakeFilterPage({
+  groupRoleCount = 0,
+  headingCount = 1,
+  sectionCount = 1,
+  optionRole = 'checkbox',
+  optionCount = 1,
+  selected = false,
+  hasCheckbox = true,
+  hasLabel = true,
+} = {}) {
+  const state = { selected, clicks: 0 };
+  const checkbox = { get checked() { return hasCheckbox ? state.selected : undefined; } };
+  const element = {
+    hasAttribute: () => false,
+    getAttribute: () => null,
+    matches: (selector) => optionRole === 'checkbox' && selector === 'input[type="checkbox"]',
+    get checked() { return hasCheckbox ? state.selected : undefined; },
+    querySelector: (selector) => selector === 'input[type="checkbox"]' && optionRole !== 'checkbox' && hasCheckbox ? checkbox : null,
+    closest: () => null,
+  };
+  const optionLocator = {
+    count: async () => optionCount,
+    evaluate: async (callback) => callback(element),
+    click: async () => { state.clicks += 1; state.selected = !state.selected; },
+    locator: (selector) => {
+      assert.equal(selector, 'xpath=ancestor::label[1]');
+      return {
+        count: async () => hasLabel ? 1 : 0,
+        click: async () => { state.clicks += 1; state.selected = !state.selected; },
+      };
+    },
+  };
+  const group = {
+    getByRole: (role, options) => {
+      assert.ok(['option', 'checkbox'].includes(role));
+      assert.equal(options.name, 'Pełny etat');
+      assert.equal(options.exact, true);
+      return role === optionRole ? optionLocator : { count: async () => 0 };
+    },
+  };
+  const section = {
+    count: async () => sectionCount,
+    getByRole: group.getByRole,
+  };
+  const heading = {
+    count: async () => headingCount,
+    locator: (selector) => {
+      assert.equal(selector, 'xpath=ancestor::section[1]');
+      return section;
+    },
+  };
+  const sidebar = {
+    count: async () => 1,
+    getByText: (text, options) => {
+      assert.equal(text, 'Wymiar pracy');
+      assert.equal(options.exact, true);
+      return heading;
+    },
+  };
+  const semanticGroup = {
+    count: async () => groupRoleCount,
+    getByRole: group.getByRole,
+  };
+  return {
+    clicks: () => state.clicks,
+    selected: () => state.selected,
+    getByRole: (role) => {
+      if (role === 'group') return semanticGroup;
+      if (role === 'complementary') return sidebar;
+      throw new Error(`Unexpected role: ${role}`);
+    },
   };
 }
 
@@ -221,6 +296,59 @@ test('fails closed when a category label is ambiguous', async () => {
   await assert.rejects(
     selectCategory(fakeCategoryPage({ duplicateTarget: true }), 'IT', { timeoutMs: 50 }),
     (error) => error instanceof SearchError && error.code === 'schema_changed',
+  );
+});
+
+test('resolves a plain filter heading and checks its nested checkbox', async () => {
+  const page = fakeFilterPage();
+  await selectOptionInGroup(page, 'Wymiar pracy', 'Pełny etat', true);
+  assert.equal(page.clicks(), 1);
+  assert.equal(page.selected(), true);
+});
+
+test('does not click a checkbox that already has the requested state', async () => {
+  const page = fakeFilterPage({ selected: true });
+  await selectOptionInGroup(page, 'Wymiar pracy', 'Pełny etat', true);
+  assert.equal(page.clicks(), 0);
+});
+
+test('clicks the checkbox label to clear an already-selected exclusion', async () => {
+  const page = fakeFilterPage({ selected: true });
+  await selectOptionInGroup(page, 'Wymiar pracy', 'Pełny etat', false);
+  assert.equal(page.clicks(), 1);
+  assert.equal(page.selected(), false);
+});
+
+test('keeps supporting a named ARIA group with option-role items', async () => {
+  const page = fakeFilterPage({ groupRoleCount: 1, optionRole: 'option' });
+  await selectOptionInGroup(page, 'Wymiar pracy', 'Pełny etat', true);
+  assert.equal(page.clicks(), 1);
+  assert.equal(page.selected(), true);
+});
+
+test('fails closed when a filter heading is missing or ambiguous', async () => {
+  await assert.rejects(
+    selectOptionInGroup(fakeFilterPage({ headingCount: 0 }), 'Wymiar pracy', 'Pełny etat', true),
+    (error) => error instanceof SearchError && error.code === 'schema_changed' && /Wymiar pracy/.test(error.message),
+  );
+  await assert.rejects(
+    selectOptionInGroup(fakeFilterPage({ headingCount: 2 }), 'Wymiar pracy', 'Pełny etat', true),
+    (error) => error instanceof SearchError && error.code === 'schema_changed' && /ambiguous/.test(error.message),
+  );
+});
+
+test('fails closed when an option is missing, ambiguous, or has unreadable state', async () => {
+  await assert.rejects(
+    selectOptionInGroup(fakeFilterPage({ optionCount: 0 }), 'Wymiar pracy', 'Pełny etat', true),
+    (error) => error instanceof SearchError && error.code === 'filter_unavailable',
+  );
+  await assert.rejects(
+    selectOptionInGroup(fakeFilterPage({ optionCount: 2 }), 'Wymiar pracy', 'Pełny etat', true),
+    (error) => error instanceof SearchError && error.code === 'schema_changed' && /ambiguous/.test(error.message),
+  );
+  await assert.rejects(
+    selectOptionInGroup(fakeFilterPage({ hasCheckbox: false }), 'Wymiar pracy', 'Pełny etat', true),
+    (error) => error instanceof SearchError && error.code === 'schema_changed' && /selection state/.test(error.message),
   );
 });
 

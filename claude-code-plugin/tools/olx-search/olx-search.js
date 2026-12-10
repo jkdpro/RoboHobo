@@ -199,19 +199,61 @@ function desiredFilters(request) {
   return result;
 }
 
-async function selectOptionInGroup(page, groupName, optionName, select) {
-  const group = page.getByRole('group', { name: groupName, exact: true });
-  if (await group.count() === 0) throw new SearchError('schema_changed', `OLX filter group not found: ${groupName}`);
+async function resolveFilterGroup(page, groupName) {
+  const semanticGroup = page.getByRole('group', { name: groupName, exact: true });
+  const semanticGroupCount = await semanticGroup.count();
+  if (semanticGroupCount > 1) throw new SearchError('schema_changed', `OLX filter group is ambiguous: ${groupName}`);
+  if (semanticGroupCount === 1) return semanticGroup;
+
+  const sidebar = page.getByRole('complementary');
+  if (await sidebar.count() !== 1) {
+    throw new SearchError('schema_changed', `OLX filter group not found: ${groupName}`);
+  }
+  const heading = sidebar.getByText(groupName, { exact: true });
+  const headingCount = await heading.count();
+  if (headingCount > 1) throw new SearchError('schema_changed', `OLX filter group is ambiguous: ${groupName}`);
+  if (headingCount === 0) throw new SearchError('schema_changed', `OLX filter group not found: ${groupName}`);
+
+  const section = heading.locator('xpath=ancestor::section[1]');
+  if (await section.count() !== 1) {
+    throw new SearchError('schema_changed', `OLX filter section not found or ambiguous: ${groupName}`);
+  }
+  return section;
+}
+
+export async function selectOptionInGroup(page, groupName, optionName, select) {
+  const group = await resolveFilterGroup(page, groupName);
   const option = group.getByRole('option', { name: optionName, exact: true });
-  if (await option.count() === 0) throw new SearchError('filter_unavailable', `OLX option not found: ${groupName} / ${optionName}`);
-  const state = await option.evaluate((element) => {
+  let optionLocator = option;
+  let optionRole = 'option';
+  let optionCount = await option.count();
+  if (optionCount > 1) throw new SearchError('schema_changed', `OLX option is ambiguous: ${groupName} / ${optionName}`);
+  if (optionCount === 0) {
+    optionRole = 'checkbox';
+    optionLocator = group.getByRole('checkbox', { name: optionName, exact: true });
+    optionCount = await optionLocator.count();
+  }
+  if (optionCount > 1) throw new SearchError('schema_changed', `OLX option is ambiguous: ${groupName} / ${optionName}`);
+  if (optionCount === 0) throw new SearchError('filter_unavailable', `OLX option not found: ${groupName} / ${optionName}`);
+
+  const state = await optionLocator.evaluate((element) => {
     if (element.hasAttribute('aria-selected')) return element.getAttribute('aria-selected') === 'true';
     if (element.hasAttribute('aria-checked')) return element.getAttribute('aria-checked') === 'true';
-    const checkbox = element.querySelector('input[type="checkbox"]');
+    if (element.matches('input[type="checkbox"]')) return element.checked;
+    const checkbox = element.querySelector('input[type="checkbox"]') ?? element.closest('label')?.querySelector('input[type="checkbox"]');
     return checkbox ? checkbox.checked : null;
   });
-  if (state === null) throw new SearchError('schema_changed', `Cannot determine selection state for ${groupName} / ${optionName}.`);
-  if (state !== select) await option.click({ timeout: ACTION_TIMEOUT_MS });
+  if (typeof state !== 'boolean') throw new SearchError('schema_changed', `Cannot determine selection state for ${groupName} / ${optionName}.`);
+  if (state === select) return;
+
+  if (optionRole === 'checkbox') {
+    const label = optionLocator.locator('xpath=ancestor::label[1]');
+    if (await label.count() === 1) {
+      await label.click({ timeout: ACTION_TIMEOUT_MS });
+      return;
+    }
+  }
+  await optionLocator.click({ timeout: ACTION_TIMEOUT_MS });
 }
 
 const CATEGORY_POLL_MS = 50;
